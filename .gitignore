@@ -1,0 +1,5 @@
+*.jpg
+*.webp
+.claude
+/target
+CLAUDE.md

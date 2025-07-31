@@ -58,6 +58,10 @@ pub struct Cli {
     #[arg(long, visible_aliases = &["larger-side", "max-side", "longer-size"])]
     pub longer_side: Option<u32>,
 
+    /// Quantize size to be divisible by this value
+    #[arg(long, default_value_t = 1)]
+    pub quantize_size: u32,
+
     /// Only resize if would shrink the image from original
     #[arg(long, default_value_t = false, conflicts_with = "only_enlarge")]
     pub only_shrink: bool,
@@ -169,6 +173,7 @@ fn main() -> Result<()> {
         width: cli.width,
         height: cli.height,
         longer_side: cli.longer_side,
+        quantize_size: cli.quantize_size,
         resize_if: if cli.only_enlarge {
             image_processing::ResizeIf::IfWouldEnlarge
         } else if cli.only_shrink {
@@ -189,10 +194,6 @@ fn main() -> Result<()> {
         img
     };
     let (target_width, target_height) = resized_img.dimensions();
-    if cli.debug {
-        info!("Target dimensions: {}x{}", target_width, target_height);
-    }
-
     let optimize_args = OptimizeArgs {
         quality: cli.quality,
         min_similarity: cli.min_similarity,
@@ -203,8 +204,8 @@ fn main() -> Result<()> {
         png_chunks,
         png_colors: cli.png_colors,
     };
-
     let algo_and_cv = optimize::optimize(&resized_img, &optimize_args)?;
+    drop(resized_img);
     let cv = algo_and_cv.compressed_version;
     if cli.debug {
         info!("Writing output to {:?}", cli.output);

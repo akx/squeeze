@@ -5,7 +5,7 @@ use std::fmt::Display;
 use tracing::{Level, debug, info, instrument, span};
 
 use crate::ImageFormat;
-use crate::encoding::{decode_image, encode_image, encode_png};
+use crate::encoding::{DitherMode, decode_image, encode_image, encode_png};
 use crate::png_read::PngChunk;
 
 #[derive(Clone)]
@@ -49,6 +49,7 @@ pub struct OptimizeArgs {
     pub format: ImageFormat,
     pub png_chunks: Option<Vec<PngChunk>>,
     pub png_colors: Option<u16>,
+    pub png_dither: bool,
 }
 
 #[instrument(skip(img), fields(similarity = %optimize_args.min_similarity.unwrap_or(0.0), min_sharpen = %optimize_args.min_sharpen, max_sharpen = %optimize_args.max_sharpen))]
@@ -81,6 +82,7 @@ pub fn find_best_sharpened_quality(
                 format: optimize_args.format,
                 png_chunks: optimize_args.png_chunks.clone(),
                 png_colors: optimize_args.png_colors,
+                png_dither: optimize_args.png_dither,
             };
             find_best_quality(&sharpened_img, &sharpen_args, &params)
         })
@@ -199,13 +201,24 @@ pub fn optimize(
 ) -> Result<CompressedVersionAndAlgorithm> {
     // Handle PNG separately since it's lossless
     if matches!(optimize_args.format, ImageFormat::Png) {
+        let dither_mode = if optimize_args.png_dither {
+            DitherMode::FloydSteinberg
+        } else {
+            DitherMode::None
+        };
         let compressed_data = encode_png(
             resized_img,
             optimize_args.png_colors,
+            dither_mode,
             optimize_args.png_chunks.as_deref(),
         )?;
         let params = if let Some(colors) = optimize_args.png_colors {
-            format!("quantized to {colors} colors")
+            match dither_mode {
+                DitherMode::FloydSteinberg => {
+                    format!("quantized to {colors} colors with dithering")
+                }
+                DitherMode::None => format!("quantized to {colors} colors without dithering"),
+            }
         } else {
             String::from("lossless")
         };

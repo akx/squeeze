@@ -3,6 +3,7 @@ use crate::png_read::PngChunk;
 use anyhow::{Context, Result};
 use color_quant::NeuQuant;
 use image::DynamicImage;
+use image::imageops::{dither, index_colors};
 use mozjpeg::{ColorSpace, Compress, Decompress};
 use png::chunk::ChunkType;
 use png::{Compression, Encoder as PngEncoder, Writer};
@@ -52,9 +53,16 @@ pub fn webp_from_memory(data: &[u8]) -> Result<DynamicImage> {
     Ok(DynamicImage::ImageRgb8(img_buffer))
 }
 
+#[derive(Debug, Copy, Clone)]
+pub enum DitherMode {
+    None,
+    FloydSteinberg,
+}
+
 pub fn encode_png(
     img: &DynamicImage,
     colors: Option<u16>,
+    dither_mode: DitherMode,
     chunks: Option<&[PngChunk]>,
 ) -> Result<Vec<u8>> {
     let mut output = Vec::new();
@@ -92,12 +100,15 @@ pub fn encode_png(
             }
         }
 
-        // Create indexed image data
-        let mut indexed_data = Vec::with_capacity((width * height) as usize);
-        for chunk in pixels.chunks_exact(4) {
-            let index = quantizer.index_of(&[chunk[0], chunk[1], chunk[2], chunk[3]]);
-            indexed_data.push(index as u8);
-        }
+        let indexed_data = match dither_mode {
+            DitherMode::None => index_colors(&rgba_img, &quantizer).into_raw(),
+            DitherMode::FloydSteinberg => {
+                let mut dithered_img = rgba_img.clone();
+                dither(&mut dithered_img, &quantizer);
+                index_colors(&dithered_img, &quantizer).into_raw()
+            }
+        };
+
         encoder.set_color(png::ColorType::Indexed);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_palette(rgb_palette);

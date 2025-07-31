@@ -95,7 +95,7 @@ pub struct Cli {
     #[arg(long, default_value_t = false, conflicts_with = "only_shrink")]
     pub only_enlarge: bool,
 
-    /// JPEG quality (1-100)
+    /// JPEG/WEBP quality (1-100)
     #[arg(long)]
     pub quality: Option<u8>,
 
@@ -122,6 +122,10 @@ pub struct Cli {
     /// Number of colors for PNG quantization (2-256)
     #[arg(long)]
     pub png_colors: Option<u16>,
+
+    /// Dither when reducing colors
+    #[arg(long, default_value_t = false)]
+    pub png_dither: bool,
 }
 
 struct InputInfo {
@@ -226,6 +230,9 @@ fn main() -> Result<()> {
                 "Sharpening options (--min-sharpen, --max-sharpen) cannot be used with PNG output"
             );
         }
+        if cli.png_dither && !cli.png_colors.is_some() {
+            anyhow::bail!("Dithering (--png-dither) requires --png-colors to be set");
+        }
     } else if cli.png_colors.is_some() {
         anyhow::bail!("PNG color quantization (--png-colors) can only be used with PNG output");
     }
@@ -269,6 +276,7 @@ fn main() -> Result<()> {
         format: output_format,
         png_chunks,
         png_colors: cli.png_colors,
+        png_dither: cli.png_dither,
     };
     let algo_and_cv = optimize::optimize(&resized_img, &optimize_args)?;
     drop(resized_img);

@@ -271,7 +271,10 @@ pub fn optimize(
         params: String::from(""),
     };
     Ok(CompressedVersionAndAlgorithm {
-        algorithm: format!("encode with quality {}", compressed_version.quality),
+        algorithm: format!(
+            "{} with quality {}",
+            optimize_args.format, compressed_version.quality
+        ),
         compressed_version,
     })
 }

@@ -1,8 +1,9 @@
 use crate::image_processing::{ResizeArgs, resize_image};
 use crate::optimize::OptimizeArgs;
 use anyhow::Result;
-use clap::Parser;
+use clap::{Args, Parser};
 use image::{DynamicImage, GenericImageView, ImageBuffer, RgbaImage, open};
+use std::fmt::Display;
 use std::path::PathBuf;
 use tracing::{debug, info, instrument};
 use tracing_subscriber::prelude::*;
@@ -23,6 +24,16 @@ pub enum ImageFormat {
     Png,
 }
 
+impl Display for ImageFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImageFormat::Jpeg => write!(f, "JPEG"),
+            ImageFormat::Webp => write!(f, "WEBP"),
+            ImageFormat::Png => write!(f, "PNG"),
+        }
+    }
+}
+
 impl ImageFormat {
     pub fn from_path(path: &std::path::Path) -> Option<Self> {
         let ext = path
@@ -38,16 +49,23 @@ impl ImageFormat {
     }
 }
 
-#[derive(Parser)]
-#[command(author, version, about, long_about = None)]
-pub struct Cli {
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub struct InputArgs {
     /// Input image file
-    #[arg(short, long)]
-    pub input: Option<PathBuf>,
+    #[arg(short = 'i', long = "input", conflicts_with = "clipboard")]
+    pub file: Option<PathBuf>,
 
     /// Input from clipboard (if no input file is provided)
     #[arg(long, conflicts_with = "input")]
     pub clipboard: bool,
+}
+
+#[derive(Parser)]
+#[command(author, version, about, long_about = None)]
+pub struct Cli {
+    #[clap(flatten)]
+    input: InputArgs,
 
     /// Output image file
     #[arg(short, long)]
@@ -106,6 +124,67 @@ pub struct Cli {
     pub png_colors: Option<u16>,
 }
 
+struct InputInfo {
+    original_size: u64,
+    image: DynamicImage,
+    png_chunks: Option<Vec<png_read::PngChunk>>,
+}
+
+fn read_input(ii: &InputArgs, is_png_output: bool) -> Result<InputInfo> {
+    if let Some(input) = &ii.file {
+        let input_format =
+            ImageFormat::from_path(&input).ok_or(anyhow::anyhow!("Invalid input format"))?;
+        let original_size = std::fs::metadata(input)?.len();
+        let image = open(input)?;
+        // Parse PNG chunks if we're doing PNG -> PNG conversion for chunk preservation
+        let png_chunks = if is_png_output {
+            if matches!(input_format, ImageFormat::Png) {
+                let mut reader = std::fs::File::open(input)?;
+                let chunks = png_read::parse_png_chunks(&mut reader)?;
+                drop(reader);
+                let chunk_names = chunks
+                    .iter()
+                    .map(|c| String::from_utf8_lossy(&c.chunk_type.0))
+                    .collect::<Vec<_>>();
+                info!(
+                    "Found {} PNG chunks to preserve: {:?}",
+                    chunks.len(),
+                    chunk_names
+                );
+                Some(chunks)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        return Ok(InputInfo {
+            original_size,
+            image,
+            png_chunks,
+        });
+    }
+    #[cfg(feature = "clipboard")]
+    if ii.clipboard {
+        let mut clipboard = Clipboard::new()?;
+        let image = clipboard.get_image()?;
+        let original_size = image.bytes.len() as u64;
+        let image = ImageBuffer::from_raw(
+            image.width.try_into().unwrap(),
+            image.height.try_into().unwrap(),
+            image.bytes.into_owned(),
+        )
+        .unwrap();
+        let image = DynamicImage::ImageRgba8(image);
+        return Ok(InputInfo {
+            original_size,
+            image,
+            png_chunks: None,
+        });
+    }
+    anyhow::bail!("No input option provided");
+}
+
 #[instrument]
 fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -131,12 +210,6 @@ fn main() -> Result<()> {
     let output_format =
         ImageFormat::from_path(&cli.output).ok_or(anyhow::anyhow!("Invalid output format"))?;
 
-    let input_format = if let Some(input) = &cli.input {
-        Some(ImageFormat::from_path(&input).ok_or(anyhow::anyhow!("Invalid input format"))?)
-    } else {
-        None
-    };
-
     let is_png_output = matches!(output_format, ImageFormat::Png);
     if is_png_output {
         if cli.max_size.is_some() {
@@ -156,55 +229,11 @@ fn main() -> Result<()> {
     } else if cli.png_colors.is_some() {
         anyhow::bail!("PNG color quantization (--png-colors) can only be used with PNG output");
     }
-
-    let (original_size, img, png_chunks) = if let Some(input) = &cli.input {
-        let original_size = std::fs::metadata(input)?.len();
-        let img = open(input)?;
-        // Parse PNG chunks if we're doing PNG -> PNG conversion for chunk preservation
-        let png_chunks = if is_png_output {
-            if matches!(input_format, Some(ImageFormat::Png)) {
-                let mut reader = std::fs::File::open(input)?;
-                let chunks = png_read::parse_png_chunks(&mut reader)?;
-                drop(reader);
-                let chunk_names = chunks
-                    .iter()
-                    .map(|c| String::from_utf8_lossy(&c.chunk_type.0))
-                    .collect::<Vec<_>>();
-                info!(
-                    "Found {} PNG chunks to preserve: {:?}",
-                    chunks.len(),
-                    chunk_names
-                );
-                Some(chunks)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        (original_size, img, png_chunks)
-    } else if cli.clipboard {
-        #[cfg(feature = "clipboard")]
-        {
-            let mut clipboard = Clipboard::new()?;
-            let image = clipboard.get_image()?;
-            let original_size = image.bytes.len() as u64;
-            let image = ImageBuffer::from_raw(
-                image.width.try_into().unwrap(),
-                image.height.try_into().unwrap(),
-                image.bytes.into_owned(),
-            )
-            .unwrap();
-            let image = DynamicImage::ImageRgba8(image);
-            (original_size, image, None)
-        }
-        #[cfg(not(feature = "clipboard"))]
-        {
-            anyhow::bail!("Clipboard support is not enabled in this build");
-        }
-    } else {
-        anyhow::bail!("No input file or clipboard option provided");
-    };
+    let InputInfo {
+        png_chunks,
+        original_size,
+        image: img,
+    } = read_input(&cli.input, is_png_output)?;
     let (width, height) = img.dimensions();
     let ra = ResizeArgs {
         width: cli.width,

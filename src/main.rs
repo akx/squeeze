@@ -2,10 +2,13 @@ use crate::image_processing::{ResizeArgs, resize_image};
 use crate::optimize::OptimizeArgs;
 use anyhow::Result;
 use clap::Parser;
-use image::{GenericImageView, open};
+use image::{DynamicImage, GenericImageView, ImageBuffer, RgbaImage, open};
 use std::path::PathBuf;
 use tracing::{debug, info, instrument};
 use tracing_subscriber::prelude::*;
+
+#[cfg(feature = "clipboard")]
+use arboard::Clipboard;
 
 mod cli;
 mod encoding;
@@ -40,7 +43,11 @@ impl ImageFormat {
 pub struct Cli {
     /// Input image file
     #[arg(short, long)]
-    pub input: PathBuf,
+    pub input: Option<PathBuf>,
+
+    /// Input from clipboard (if no input file is provided)
+    #[arg(long, conflicts_with = "input")]
+    pub clipboard: bool,
 
     /// Output image file
     #[arg(short, long)]
@@ -124,8 +131,11 @@ fn main() -> Result<()> {
     let output_format =
         ImageFormat::from_path(&cli.output).ok_or(anyhow::anyhow!("Invalid output format"))?;
 
-    let input_format =
-        ImageFormat::from_path(&cli.input).ok_or(anyhow::anyhow!("Invalid input format"))?;
+    let input_format = if let Some(input) = &cli.input {
+        Some(ImageFormat::from_path(&input).ok_or(anyhow::anyhow!("Invalid input format"))?)
+    } else {
+        None
+    };
 
     let is_png_output = matches!(output_format, ImageFormat::Png);
     if is_png_output {
@@ -147,27 +157,54 @@ fn main() -> Result<()> {
         anyhow::bail!("PNG color quantization (--png-colors) can only be used with PNG output");
     }
 
-    // Parse PNG chunks if we're doing PNG -> PNG conversion for chunk preservation
-    let png_chunks = if is_png_output && matches!(input_format, ImageFormat::Png) {
-        let mut reader = std::fs::File::open(&cli.input)?;
-        let chunks = png_read::parse_png_chunks(&mut reader)?;
-        drop(reader);
-        let chunk_names = chunks
-            .iter()
-            .map(|c| String::from_utf8_lossy(&c.chunk_type.0))
-            .collect::<Vec<_>>();
-        info!(
-            "Found {} PNG chunks to preserve: {:?}",
-            chunks.len(),
-            chunk_names
-        );
-        Some(chunks)
+    let (original_size, img, png_chunks) = if let Some(input) = &cli.input {
+        let original_size = std::fs::metadata(input)?.len();
+        let img = open(input)?;
+        // Parse PNG chunks if we're doing PNG -> PNG conversion for chunk preservation
+        let png_chunks = if is_png_output {
+            if matches!(input_format, Some(ImageFormat::Png)) {
+                let mut reader = std::fs::File::open(input)?;
+                let chunks = png_read::parse_png_chunks(&mut reader)?;
+                drop(reader);
+                let chunk_names = chunks
+                    .iter()
+                    .map(|c| String::from_utf8_lossy(&c.chunk_type.0))
+                    .collect::<Vec<_>>();
+                info!(
+                    "Found {} PNG chunks to preserve: {:?}",
+                    chunks.len(),
+                    chunk_names
+                );
+                Some(chunks)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (original_size, img, png_chunks)
+    } else if cli.clipboard {
+        #[cfg(feature = "clipboard")]
+        {
+            let mut clipboard = Clipboard::new()?;
+            let image = clipboard.get_image()?;
+            let original_size = image.bytes.len() as u64;
+            let image = ImageBuffer::from_raw(
+                image.width.try_into().unwrap(),
+                image.height.try_into().unwrap(),
+                image.bytes.into_owned(),
+            )
+            .unwrap();
+            let image = DynamicImage::ImageRgba8(image);
+            (original_size, image, None)
+        }
+        #[cfg(not(feature = "clipboard"))]
+        {
+            anyhow::bail!("Clipboard support is not enabled in this build");
+        }
     } else {
-        None
+        anyhow::bail!("No input file or clipboard option provided");
     };
-
-    let original_size = std::fs::metadata(&cli.input)?.len();
-    let img = open(&cli.input)?;
     let (width, height) = img.dimensions();
     let ra = ResizeArgs {
         width: cli.width,

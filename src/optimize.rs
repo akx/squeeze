@@ -4,8 +4,9 @@ use rayon::prelude::*;
 use std::fmt::Display;
 use tracing::{Level, debug, info, instrument, span};
 
-use crate::OutputFormat;
-use crate::encoding::{decode_image, encode_image};
+use crate::ImageFormat;
+use crate::encoding::{decode_image, encode_image, encode_png};
+use crate::png_read::PngChunk;
 
 #[derive(Clone)]
 pub struct CompressedVersion {
@@ -45,7 +46,9 @@ pub struct OptimizeArgs {
     pub min_sharpen: f32,
     pub max_sharpen: f32,
     pub max_size: Option<usize>,
-    pub format: OutputFormat,
+    pub format: ImageFormat,
+    pub png_chunks: Option<Vec<PngChunk>>,
+    pub png_colors: Option<u16>,
 }
 
 #[instrument(skip(img), fields(similarity = %optimize_args.min_similarity.unwrap_or(0.0), min_sharpen = %optimize_args.min_sharpen, max_sharpen = %optimize_args.max_sharpen))]
@@ -76,6 +79,8 @@ pub fn find_best_sharpened_quality(
                 max_sharpen: optimize_args.max_sharpen,
                 max_size: optimize_args.max_size,
                 format: optimize_args.format,
+                png_chunks: optimize_args.png_chunks.clone(),
+                png_colors: optimize_args.png_colors,
             };
             find_best_quality(&sharpened_img, &sharpen_args, &params)
         })
@@ -192,16 +197,39 @@ pub fn optimize(
     resized_img: &DynamicImage,
     optimize_args: &OptimizeArgs,
 ) -> Result<CompressedVersionAndAlgorithm> {
+    // Handle PNG separately since it's lossless
+    if matches!(optimize_args.format, ImageFormat::Png) {
+        let compressed_data = encode_png(
+            resized_img,
+            optimize_args.png_colors,
+            optimize_args.png_chunks.as_deref(),
+        )?;
+        let params = if let Some(colors) = optimize_args.png_colors {
+            format!("quantized to {colors} colors")
+        } else {
+            String::from("lossless")
+        };
+        let compressed_version = CompressedVersion {
+            compressed_data,
+            similarity: None,
+            quality: 0, // Quality is not applicable for PNG
+            params,
+        };
+        return Ok(CompressedVersionAndAlgorithm {
+            algorithm: "PNG encoding".to_string(),
+            compressed_version,
+        });
+    }
     if let Some(min_similarity) = optimize_args.min_similarity {
         let (algorithm, compressed_version) =
             if optimize_args.min_sharpen < optimize_args.max_sharpen {
                 (
-                    format!("best with similarity >= {}", min_similarity),
+                    format!("best with similarity >= {min_similarity}"),
                     find_best_sharpened_quality(resized_img, optimize_args)?,
                 )
             } else {
                 (
-                    format!("smallest with similarity >= {}", min_similarity),
+                    format!("smallest with similarity >= {min_similarity}"),
                     find_best_quality(resized_img, optimize_args, "")?,
                 )
             };
@@ -231,12 +259,13 @@ pub fn optimize(
             optimize_args.max_size.unwrap()
         );
     }
+    let compressed_data = encode_image(
+        resized_img,
+        optimize_args.quality.unwrap_or(90),
+        optimize_args.format,
+    )?;
     let compressed_version = CompressedVersion {
-        compressed_data: encode_image(
-            resized_img,
-            optimize_args.quality.unwrap_or(90),
-            optimize_args.format,
-        )?,
+        compressed_data,
         similarity: None,
         quality: optimize_args.quality.unwrap_or(90),
         params: String::from(""),

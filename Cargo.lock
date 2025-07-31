@@ -1111,9 +1111,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "color_quant",
  "image",
  "image-compare",
  "mozjpeg",
+ "png",
  "rayon",
  "tracing",
  "tracing-subscriber",

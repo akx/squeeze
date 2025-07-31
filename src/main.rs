@@ -4,29 +4,32 @@ use anyhow::Result;
 use clap::Parser;
 use image::{GenericImageView, open};
 use std::path::PathBuf;
-use tracing::{info, instrument};
+use tracing::{debug, info, instrument};
 use tracing_subscriber::prelude::*;
 
 mod cli;
 mod encoding;
 mod image_processing;
 mod optimize;
+mod png_read;
 
 #[derive(Debug, Clone, Copy)]
-pub enum OutputFormat {
+pub enum ImageFormat {
     Jpeg,
     Webp,
+    Png,
 }
 
-impl OutputFormat {
+impl ImageFormat {
     pub fn from_path(path: &std::path::Path) -> Option<Self> {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_lowercase());
         match ext.as_deref() {
-            Some("jpg") | Some("jpeg") => Some(OutputFormat::Jpeg),
-            Some("webp") => Some(OutputFormat::Webp),
+            Some("jpg") | Some("jpeg") => Some(ImageFormat::Jpeg),
+            Some("webp") => Some(ImageFormat::Webp),
+            Some("png") => Some(ImageFormat::Png),
             _ => None,
         }
     }
@@ -44,16 +47,24 @@ pub struct Cli {
     pub output: PathBuf,
 
     /// Target width
-    #[arg(long)]
+    #[arg(long, conflicts_with = "longer_side")]
     pub width: Option<u32>,
 
     /// Target height
-    #[arg(long)]
+    #[arg(long, conflicts_with = "longer_side")]
     pub height: Option<u32>,
 
     /// Target length for the longer side
-    #[arg(long)]
+    #[arg(long, visible_aliases = &["larger-side", "max-side", "longer-size"])]
     pub longer_side: Option<u32>,
+
+    /// Only resize if would shrink the image from original
+    #[arg(long, default_value_t = false, conflicts_with = "only_enlarge")]
+    pub only_shrink: bool,
+
+    /// Only resize if would enlarge the image from original
+    #[arg(long, default_value_t = false, conflicts_with = "only_shrink")]
+    pub only_enlarge: bool,
 
     /// JPEG quality (1-100)
     #[arg(long)]
@@ -78,6 +89,10 @@ pub struct Cli {
     /// Enable debug logging with performance tracing
     #[arg(long)]
     pub debug: bool,
+
+    /// Number of colors for PNG quantization (2-256)
+    #[arg(long)]
+    pub png_colors: Option<u16>,
 }
 
 #[instrument]
@@ -102,39 +117,81 @@ fn main() -> Result<()> {
         info!("Starting squeeze image processor (debug mode)");
     }
 
+    let output_format =
+        ImageFormat::from_path(&cli.output).ok_or(anyhow::anyhow!("Invalid output format"))?;
+
+    let input_format =
+        ImageFormat::from_path(&cli.input).ok_or(anyhow::anyhow!("Invalid input format"))?;
+
+    let is_png_output = matches!(output_format, ImageFormat::Png);
+    if is_png_output {
+        if cli.max_size.is_some() {
+            anyhow::bail!("Maximum size (--max-size) cannot be used with PNG output");
+        }
+        if cli.quality.is_some() {
+            anyhow::bail!("JPEG quality (--quality) cannot be used with PNG output");
+        }
+        if cli.min_similarity.is_some() {
+            anyhow::bail!("Minimum similarity (--min-similarity) cannot be used with PNG output");
+        }
+        if cli.min_sharpen != 0.0 || cli.max_sharpen != 0.0 {
+            anyhow::bail!(
+                "Sharpening options (--min-sharpen, --max-sharpen) cannot be used with PNG output"
+            );
+        }
+    } else if cli.png_colors.is_some() {
+        anyhow::bail!("PNG color quantization (--png-colors) can only be used with PNG output");
+    }
+
+    // Parse PNG chunks if we're doing PNG -> PNG conversion for chunk preservation
+    let png_chunks = if is_png_output && matches!(input_format, ImageFormat::Png) {
+        let mut reader = std::fs::File::open(&cli.input)?;
+        let chunks = png_read::parse_png_chunks(&mut reader)?;
+        drop(reader);
+        let chunk_names = chunks
+            .iter()
+            .map(|c| String::from_utf8_lossy(&c.chunk_type.0))
+            .collect::<Vec<_>>();
+        info!(
+            "Found {} PNG chunks to preserve: {:?}",
+            chunks.len(),
+            chunk_names
+        );
+        Some(chunks)
+    } else {
+        None
+    };
+
     let original_size = std::fs::metadata(&cli.input)?.len();
     let img = open(&cli.input)?;
     let (width, height) = img.dimensions();
-    if cli.debug {
-        info!("Loading image from {:?}", cli.input);
-        info!(
-            "Original image: {}x{} pixels, {} bytes",
-            width, height, original_size
-        );
-    }
     let ra = ResizeArgs {
         width: cli.width,
         height: cli.height,
         longer_side: cli.longer_side,
+        resize_if: if cli.only_enlarge {
+            image_processing::ResizeIf::IfWouldEnlarge
+        } else if cli.only_shrink {
+            image_processing::ResizeIf::IfWouldShrink
+        } else {
+            image_processing::ResizeIf::Always
+        },
     };
     let resized_img = if ra.is_some() {
-        if cli.debug {
-            info!("Resizing image with parameters: {:?}", ra);
+        match resize_image(&img, ra) {
+            Some(resized) => {
+                drop(img);
+                resized
+            }
+            None => img,
         }
-        resize_image(&img, ra)
     } else {
-        if cli.debug {
-            info!("No resize needed");
-        }
         img
     };
     let (target_width, target_height) = resized_img.dimensions();
     if cli.debug {
         info!("Target dimensions: {}x{}", target_width, target_height);
     }
-
-    let output_format =
-        OutputFormat::from_path(&cli.output).ok_or(anyhow::anyhow!("Invalid output format"))?;
 
     let optimize_args = OptimizeArgs {
         quality: cli.quality,
@@ -143,11 +200,10 @@ fn main() -> Result<()> {
         max_sharpen: cli.max_sharpen,
         max_size: cli.max_size,
         format: output_format,
+        png_chunks,
+        png_colors: cli.png_colors,
     };
 
-    if cli.debug {
-        info!("Starting optimization with args: {:?}", optimize_args);
-    }
     let algo_and_cv = optimize::optimize(&resized_img, &optimize_args)?;
     let cv = algo_and_cv.compressed_version;
     if cli.debug {

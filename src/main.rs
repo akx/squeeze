@@ -1,9 +1,9 @@
 use crate::image_processing::{ResizeArgs, resize_image};
 use crate::optimize::OptimizeArgs;
 use anyhow::{Context, Result};
-use clap::{Args, Parser};
+use clap::{Args, Parser, ValueEnum};
 use humansize::{DECIMAL, format_size};
-use image::{DynamicImage, GenericImageView, ImageBuffer, open};
+use image::{ColorType, DynamicImage, GenericImageView, ImageBuffer, open};
 use parse_size::parse_size;
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -36,6 +36,42 @@ impl Display for ImageFormat {
             ImageFormat::Png => write!(f, "PNG"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PrecisionLossPolicy {
+    Allow,
+    Warn,
+    Forbid,
+}
+
+fn channel_bit_depth(color: ColorType) -> Result<u8> {
+    // image::ColorType is #[non_exhaustive]; the wildcard is required by rustc.
+    // We fail loudly on unknown variants so a future `image` crate upgrade
+    // doesn't silently misclassify a new pixel format.
+    match color {
+        ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8 => Ok(8),
+        ColorType::L16 | ColorType::La16 | ColorType::Rgb16 | ColorType::Rgba16 => Ok(16),
+        ColorType::Rgb32F | ColorType::Rgba32F => Ok(32),
+        other => anyhow::bail!("Unsupported pixel format: {other:?}"),
+    }
+}
+
+fn check_precision_loss(img: &DynamicImage, policy: PrecisionLossPolicy) -> Result<()> {
+    let bits = channel_bit_depth(img.color())?;
+    if bits != 8 {
+        let msg = format!(
+            "Input has {bits}-bit channels; will be narrowed to 8-bit for encoding (precision loss)."
+        );
+        match policy {
+            PrecisionLossPolicy::Allow => {}
+            PrecisionLossPolicy::Warn => eprintln!("Warning: {msg}"),
+            PrecisionLossPolicy::Forbid => {
+                anyhow::bail!("{msg} Pass --precision-loss=allow to proceed.")
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ImageFormat {
@@ -168,6 +204,10 @@ pub struct Cli {
     /// Dither when reducing colors
     #[arg(long, default_value_t = false)]
     pub png_dither: bool,
+
+    /// Policy for inputs that would be narrowed to 8-bit (e.g. 16-bit PNGs)
+    #[arg(long, value_enum, default_value_t = PrecisionLossPolicy::Warn)]
+    pub precision_loss: PrecisionLossPolicy,
 }
 
 struct InputInfo {
@@ -280,6 +320,7 @@ fn process_image(cli: &Cli) -> Result<()> {
         format_size(original_size, DECIMAL),
         cli.output.display()
     );
+    check_precision_loss(&img, cli.precision_loss)?;
     let ra = ResizeArgs {
         width: cli.width,
         height: cli.height,

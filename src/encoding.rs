@@ -32,6 +32,18 @@ pub fn jpeg_from_memory(data: &[u8]) -> Result<DynamicImage> {
 // WebP functions
 #[instrument(skip(img), fields(dimensions = %format!("{}x{}", img.width(), img.height()), quality = %quality))]
 pub fn webp_into_memory(img: &DynamicImage, quality: f32) -> Result<Vec<u8>> {
+    let owned;
+    let img = match img {
+        DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => img,
+        other if other.color().has_alpha() => {
+            owned = DynamicImage::ImageRgba8(other.to_rgba8());
+            &owned
+        }
+        other => {
+            owned = DynamicImage::ImageRgb8(other.to_rgb8());
+            &owned
+        }
+    };
     match Encoder::from_image(img) {
         Ok(encoder) => Ok(encoder.encode(quality).to_owned()),
         Err(e) => Err(anyhow::anyhow!("Failed to create WebP encoder: {}", e)),
@@ -122,6 +134,8 @@ pub fn encode_png(
         writer.write_image_data(&indexed_data)?;
         write_chunks(&mut writer, &post_chunks)?;
     } else {
+        // TODO: PNG supports 16-bit channels natively; we could preserve Rgb16/Rgba16
+        // inputs losslessly here instead of narrowing to 8-bit.
         match img {
             DynamicImage::ImageRgba8(_) => {
                 encoder.set_color(png::ColorType::Rgba);

@@ -1,12 +1,12 @@
 use crate::image_processing::{ResizeArgs, resize_image};
 use crate::optimize::OptimizeArgs;
 use anyhow::{Context, Result};
-use clap::{Args, Parser, ValueEnum};
+use clap::{ArgGroup, Args, Parser, ValueEnum};
 use humansize::{DECIMAL, format_size};
 use image::{ColorType, DynamicImage, GenericImageView, ImageBuffer, open};
 use parse_size::parse_size;
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{info, instrument};
 use tracing_subscriber::prelude::*;
 
@@ -21,8 +21,9 @@ mod png_read;
 #[cfg(test)]
 mod test_utils;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ImageFormat {
+    #[value(alias = "jpg")]
     Jpeg,
     Webp,
     Png,
@@ -87,6 +88,14 @@ impl ImageFormat {
             _ => None,
         }
     }
+
+    pub fn extension(&self) -> &'static str {
+        match self {
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Webp => "webp",
+            ImageFormat::Png => "png",
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -107,13 +116,18 @@ fn parse_size_s(s: &str) -> Result<u64, String> {
 
 #[derive(Debug, Parser)]
 #[command(author, version, about, long_about = None)]
+#[command(group(ArgGroup::new("output_target").required(true).args(["output", "output_format"])))]
 pub struct Cli {
     #[clap(flatten)]
     input: InputArgs,
 
     /// Output image file
     #[arg(short, long)]
-    pub output: PathBuf,
+    pub output: Option<PathBuf>,
+
+    /// Output format; output file name is derived from the input file name
+    #[arg(short = 'O', long, value_enum, conflicts_with = "clipboard")]
+    pub output_format: Option<ImageFormat>,
 
     /// Allow overwriting existing output file
     #[arg(long, short_alias = 'f', default_value_t = false)]
@@ -273,18 +287,32 @@ fn read_input(ii: &InputArgs, read_png_chunks: bool) -> Result<InputInfo> {
     anyhow::bail!("No input option provided");
 }
 
+fn resolve_output_path(cli: &Cli) -> Result<PathBuf> {
+    if let Some(output) = &cli.output {
+        return Ok(output.clone());
+    }
+    if let Some(format) = cli.output_format {
+        let input = cli
+            .input
+            .file
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--output-format requires an input file"))?;
+        return Ok(input.with_extension(format.extension()));
+    }
+    anyhow::bail!("No output option provided");
+}
+
 #[instrument]
 fn process_image(cli: &Cli) -> Result<()> {
-    if cli.output.exists() && !cli.overwrite {
-        println!(
-            "Output file {} already exists, skipping",
-            cli.output.display()
-        );
+    let output = resolve_output_path(cli)?;
+    let output: &Path = &output;
+    if output.exists() && !cli.overwrite {
+        println!("Output file {} already exists, skipping", output.display());
         return Ok(());
     }
 
     let output_format =
-        ImageFormat::from_path(&cli.output).ok_or(anyhow::anyhow!("Invalid output format"))?;
+        ImageFormat::from_path(output).ok_or(anyhow::anyhow!("Invalid output format"))?;
 
     let is_png_output = matches!(output_format, ImageFormat::Png);
     if is_png_output {
@@ -318,7 +346,7 @@ fn process_image(cli: &Cli) -> Result<()> {
     println!(
         "Processing image: {input_name} ({width}×{height}, {}) → {}",
         format_size(original_size, DECIMAL),
-        cli.output.display()
+        output.display()
     );
     check_precision_loss(&img, cli.precision_loss)?;
     let ra = ResizeArgs {
@@ -372,7 +400,7 @@ fn process_image(cli: &Cli) -> Result<()> {
         return Ok(());
     }
 
-    std::fs::write(&cli.output, &cv.compressed_data)?;
+    std::fs::write(output, &cv.compressed_data)?;
     let new_size_percentage = (new_size as f64 / original_size as f64) * 100.0;
     println!("{}: {}", algo_and_cv.algorithm, cv);
     if width != target_width || height != target_height {
@@ -464,6 +492,36 @@ mod tests {
         let output_size = std::fs::metadata(&output_path).unwrap().len();
         let input_size = std::fs::metadata(&input_path).unwrap().len();
         assert!(output_size < input_size);
+    }
+
+    #[test]
+    fn test_output_format_derives_output_path() {
+        let temp_dir = tempdir().unwrap();
+        let input_path = temp_dir.path().join("foo.png");
+        generate_xor_pattern(64, 64).save(&input_path).unwrap();
+
+        let cli = Cli::parse_from(["squeeze", "-i", input_path.to_str().unwrap(), "-O", "webp"]);
+        assert_eq!(
+            resolve_output_path(&cli).unwrap(),
+            temp_dir.path().join("foo.webp")
+        );
+        process_image(&cli).unwrap();
+        assert!(temp_dir.path().join("foo.webp").exists());
+
+        let cli = Cli::parse_from(["squeeze", "-i", "a/b.c.png", "-O", "jpg"]);
+        assert_eq!(
+            resolve_output_path(&cli).unwrap(),
+            PathBuf::from("a/b.c.jpg")
+        );
+    }
+
+    #[test]
+    fn test_output_and_output_format_conflict() {
+        assert!(
+            Cli::try_parse_from(["squeeze", "-i", "a.png", "-o", "a.jpg", "-O", "webp"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["squeeze", "-i", "a.png"]).is_err());
+        assert!(Cli::try_parse_from(["squeeze", "--clipboard", "-O", "webp"]).is_err());
     }
 
     #[test]
